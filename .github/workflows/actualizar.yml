@@ -57,7 +57,7 @@ jobs:
       # Anotar la fecha de cada actualización lo mantiene activo.
       - name: Anotar la fecha
         if: github.event_name == 'schedule'
-        run: |
+        run: | 
           date -u +"%Y-%m-%d %H:%M UTC" > ultima_actualizacion.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
