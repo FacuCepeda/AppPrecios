@@ -2,11 +2,12 @@
 # y publica la app "¿Dónde conviene?" en GitHub Pages con esos precios.
 name: Actualizar precios
 
-# Corre todos los días a las 9:23 de Argentina (12:23 UTC),
-# cuando tocás "Run workflow" y cuando cambiás algún archivo.
+# Corre todos los días a las 16:47 de Argentina (19:47 UTC), cuando la base
+# del día ya está publicada; también cuando tocás "Run workflow" y cuando
+# cambiás algún archivo.
 on:
   schedule:
-    - cron: "23 12 * * *"
+    - cron: "47 19 * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -31,7 +32,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Bajar precios de General Roca
         run: |
@@ -57,7 +58,7 @@ jobs:
       # Anotar la fecha de cada actualización lo mantiene activo.
       - name: Anotar la fecha
         if: github.event_name == 'schedule'
-        run: | 
+        run: |
           date -u +"%Y-%m-%d %H:%M UTC" > ultima_actualizacion.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
