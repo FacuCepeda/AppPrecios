@@ -1,0 +1,63 @@
+# Todos los días baja los precios SEPA (Precios Claros) de General Roca
+# y publica la app "¿Dónde conviene?" en GitHub Pages con esos precios.
+name: Actualizar precios
+
+on:
+  schedule:
+    - cron: "23 12 * * *"   # todos los días a las 9:23 de Argentina (12:23 UTC)
+  workflow_dispatch:        # botón "Run workflow" para correrlo a mano
+  push:
+    branches: [main]        # también cuando cambiás algún archivo
+
+permissions:
+  contents: write   # para anotar la fecha en ultima_actualizacion.txt
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Bajar precios de General Roca
+        run: |
+          mkdir -p sitio
+          python actualizar_precios.py \
+            --ciudad "General Roca" --provincia "Río Negro" \
+            --lat -39.033 --lon -67.583 --radio 8 \
+            --lugar "General Roca" \
+            --cache "$RUNNER_TEMP/sepa" \
+            --salida sitio/precios.json
+          cp index.html sitio/
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: sitio
+
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+      # GitHub pausa las tareas diarias de un repositorio que pasa 60 días sin cambios.
+      # Anotar la fecha de cada actualización lo mantiene activo.
+      - name: Anotar la fecha
+        if: github.event_name == 'schedule'
+        run: |
+          date -u +"%Y-%m-%d %H:%M UTC" > ultima_actualizacion.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ultima_actualizacion.txt
+          git commit -m "Precios actualizados" && git push || echo "Sin cambios para guardar"
