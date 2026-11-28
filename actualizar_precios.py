@@ -13,8 +13,13 @@ Ejemplos:
   python actualizar_precios.py --listar-localidades --provincia "Río Negro"
   python actualizar_precios.py --zip sepa_jueves.zip --ciudad "Trelew"
 
-Si la descarga automática falla, bajá a mano el .zip del día desde
-https://datos.produccion.gob.ar/dataset/sepa-precios y usá --zip.
+De dónde baja la base:
+  1. Del sitio oficial (datos.produccion.gob.ar). Funciona desde Argentina.
+  2. Si el sitio oficial lo rechaza (bloquea servidores de afuera, como GitHub),
+     usa la copia diaria que guarda el proyecto abierto preciazo. Abrir esa copia
+     necesita Python 3.14 o el programa zstd instalado.
+También podés bajar a mano el .zip del día desde
+https://datos.produccion.gob.ar/dataset/sepa-precios y usar --zip.
 """
 import argparse
 import json
@@ -22,6 +27,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,9 +35,12 @@ import unicodedata
 import urllib.request
 import zipfile
 from collections import Counter
+from contextlib import nullcontext
 from datetime import date, datetime
 
-CKAN = "https://datos.produccion.gob.ar/api/3/action/package_show?id=sepa-precios"
+CKAN = os.environ.get("SEPA_CKAN", "https://datos.produccion.gob.ar/api/3/action/package_show?id=sepa-precios")
+# Índice de las copias diarias de la base que guarda preciazo (github.com/catdevnull/preciazo)
+INDICE = os.environ.get("SEPA_INDICE", "https://raw.githubusercontent.com/catdevnull/sepa-precios-metadata/main/index.json")
 PAGINA = "https://datos.produccion.gob.ar/dataset/sepa-precios"
 UA = {"User-Agent": "Mozilla/5.0 (donde-conviene/1.0)"}
 
@@ -122,7 +131,26 @@ def prov_nombre(v):
 
 # ---------------------------------------------------------------- descarga
 
-def descargar(cache):
+def bajar(url, destino):
+    tmp = destino + ".parcial"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        bajado, t0 = 0, time.time()
+        while True:
+            bloque = r.read(1 << 20)
+            if not bloque:
+                break
+            f.write(bloque)
+            bajado += len(bloque)
+            if time.time() - t0 > 2:
+                t0 = time.time()
+                pct = f" ({bajado * 100 // total}%)" if total else ""
+                print(f"  {bajado >> 20} MB{pct}", flush=True)
+    os.replace(tmp, destino)
+    print(f"  listo: {bajado >> 20} MB")
+
+
+def descargar_gobierno(cache):
     print("Buscando la base SEPA más reciente en datos.produccion.gob.ar …")
     with urllib.request.urlopen(urllib.request.Request(CKAN, headers=UA), timeout=60) as r:
         pkg = json.load(r)["result"]
@@ -138,32 +166,83 @@ def descargar(cache):
 
     rec = max(recursos, key=fecha_de)
     fecha = fecha_de(rec)[0] or (rec.get("last_modified") or "")[:10] or date.today().isoformat()
-    os.makedirs(cache, exist_ok=True)
     destino = os.path.join(cache, f"sepa_{fecha}.zip")
     if os.path.exists(destino) and os.path.getsize(destino) > 0:
         print(f"Ya tenía la base del {fecha} en {destino}")
         return destino, fecha
     print(f"Descargando «{rec.get('name') or rec['url']}» (puede pesar varios cientos de MB) …")
-    tmp = destino + ".parcial"
-    with urllib.request.urlopen(urllib.request.Request(rec["url"], headers=UA), timeout=120) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        bajado, t0 = 0, time.time()
-        while True:
-            bloque = r.read(1 << 20)
-            if not bloque:
-                break
-            f.write(bloque)
-            bajado += len(bloque)
-            if time.time() - t0 > 1:
-                t0 = time.time()
-                pct = f" ({bajado * 100 // total}%)" if total else ""
-                print(f"  {bajado >> 20} MB{pct}", end="\r", flush=True)
-    os.replace(tmp, destino)
-    print(f"  listo: {bajado >> 20} MB            ")
+    bajar(rec["url"], destino)
     return destino, fecha
 
 
+def extraer_zst(archivo, carpeta):
+    os.makedirs(carpeta, exist_ok=True)
+    if sys.version_info >= (3, 14):
+        import tarfile
+        with tarfile.open(archivo, "r:zst") as t:
+            t.extractall(carpeta, filter="data")
+        return
+    if shutil.which("zstd") and shutil.which("tar"):
+        subprocess.run(["tar", "--use-compress-program=zstd -d --long=31", "-xf", archivo, "-C", carpeta], check=True)
+        return
+    raise RuntimeError("para abrir la copia hace falta Python 3.14 o el programa zstd")
+
+
+def descargar_copia(cache):
+    print("Buscando la copia diaria de la base en el archivo de preciazo …")
+    with urllib.request.urlopen(urllib.request.Request(INDICE, headers=UA), timeout=60) as r:
+        indice = json.load(r)
+    fechas = [k for k, v in indice.items() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", k) and any(e.get("link") for e in v)]
+    if not fechas:
+        raise RuntimeError("el índice de copias está vacío")
+    fecha = max(fechas)
+    link = next(e["link"] for e in indice[fecha] if e.get("link"))
+    carpeta = os.path.join(cache, f"sepa_{fecha}")
+    if os.path.exists(os.path.join(carpeta, ".completo")):
+        print(f"Ya tenía la copia del {fecha} en {carpeta}")
+        return carpeta, fecha
+    archivo = carpeta + ".tar.zst"
+    print(f"Descargando la copia del {fecha} …")
+    bajar(link, archivo)
+    print("Descomprimiendo …")
+    shutil.rmtree(carpeta, ignore_errors=True)
+    extraer_zst(archivo, carpeta)
+    open(os.path.join(carpeta, ".completo"), "w").close()
+    os.remove(archivo)
+    return carpeta, fecha
+
+
+def descargar(cache, fuente="auto"):
+    os.makedirs(cache, exist_ok=True)
+    if fuente in ("auto", "gobierno"):
+        try:
+            return descargar_gobierno(cache)
+        except Exception as e:
+            if fuente == "gobierno":
+                raise
+            print(f"El sitio oficial no respondió ({e}). Pruebo con la copia diaria.")
+    return descargar_copia(cache)
+
+
 # ---------------------------------------------------------------- lectura SEPA
+
+class Carpeta:
+    """Permite recorrer una carpeta ya descomprimida como si fuera un zip."""
+
+    def __init__(self, raiz):
+        self.filename = raiz
+        self.raiz = raiz
+
+    def namelist(self):
+        nombres = []
+        for base, _, archivos in os.walk(self.raiz):
+            for a in archivos:
+                nombres.append(os.path.relpath(os.path.join(base, a), self.raiz).replace(os.sep, "/"))
+        return sorted(nombres)
+
+    def open(self, nombre):
+        return open(os.path.join(self.raiz, *nombre.split("/")), "rb")
+
 
 def paquetes(zf, tmpdir):
     """Recorre el zip (y los zips que tenga adentro) y devuelve cada paquete
@@ -278,7 +357,8 @@ class Filtro:
 def procesar(ruta_zip, filtro, listar=False):
     supers, suc_cant, productos, localidades, fechas = {}, Counter(), {}, Counter(), []
     visibles = {}
-    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(ruta_zip) as zf:
+    fuente = nullcontext(Carpeta(ruta_zip)) if os.path.isdir(ruta_zip) else zipfile.ZipFile(ruta_zip)
+    with tempfile.TemporaryDirectory() as tmp, fuente as zf:
         for nombre, z, arch in paquetes(zf, tmp):
             banderas = {}
             if "comercio" in arch:
@@ -365,7 +445,9 @@ def main():
     ap.add_argument("--lat", type=float, help="latitud de tu casa (alternativa a --ciudad)")
     ap.add_argument("--lon", type=float, help="longitud de tu casa")
     ap.add_argument("--radio", type=float, default=8, help="radio en km alrededor de lat/lon (por defecto 8)")
-    ap.add_argument("--zip", help="usar un .zip de SEPA ya descargado")
+    ap.add_argument("--zip", help="usar un .zip de SEPA ya descargado (o una carpeta ya descomprimida)")
+    ap.add_argument("--fuente", choices=["auto", "gobierno", "copia"], default="auto",
+                    help="de dónde bajar la base: auto (oficial y, si falla, la copia), gobierno o copia")
     ap.add_argument("--salida", default="precios.json", help="archivo a generar (por defecto precios.json)")
     ap.add_argument("--cache", default="sepa_cache", help="carpeta donde guardar el zip descargado")
     ap.add_argument("--lugar", help="nombre a mostrar en la app (por defecto, la ciudad)")
@@ -383,7 +465,7 @@ def main():
         ruta, fecha = a.zip, None
     else:
         try:
-            ruta, fecha = descargar(a.cache)
+            ruta, fecha = descargar(a.cache, a.fuente)
         except Exception as e:
             print(f"\nNo pude descargar la base automáticamente ({e}).")
             print(f"Bajá a mano el .zip más reciente desde {PAGINA}")
